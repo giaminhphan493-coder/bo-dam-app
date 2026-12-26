@@ -517,4 +517,8 @@ jobs:
           path: bo-dam.apk
 
       - name: Đăng APK lên Releases
-     
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.2.${{ github.run_number }}
+          name: Bộ đàm 1.2 - lần ${{ github.run_number }}
+          files: bo-dam.apk
