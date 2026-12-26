@@ -10,41 +10,515 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Lay ma nguon
+      - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
-      - name: Cai Java 17
+      - name: Cài Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Cai Gradle 8.7
+      - name: Cài Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cài Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Cai Android SDK
+      - name: Cài thành phần SDK 34
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Build APK
+      - name: Khôi phục khóa ký
+        uses: actions/cache@v4
+        with:
+          path: keystore
+          key: bodam-keystore-v1
+
+      - name: Tạo khóa ký (chỉ lần đầu)
         run: |
-          gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk bo-dam.apk
+          mkdir -p keystore
+          if [ ! -f keystore/bodam.jks ]; then
+            keytool -genkeypair -keystore keystore/bodam.jks -storepass bodam123 -keypass bodam123 -alias bodam -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=Bo dam"
+          fi
 
-      - name: Luu APK trong Actions
+      - name: Viết mã Android
+        run: |
+          rm -rf app settings.gradle build.gradle gradle.properties
+          mkdir -p app/src/main/java/com/giaminhphan/bodamapp app/src/main/res/values app/src/main/res/mipmap-xxxhdpi app/src/main/assets/offline
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
+          rootProject.name = 'BoDam'
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+          }
+          android {
+            namespace 'com.giaminhphan.bodamapp'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.giaminhphan.bodamapp'
+              minSdk 26
+              targetSdk 34
+              versionCode 3
+              versionName '1.2'
+            }
+            signingConfigs {
+              release {
+                storeFile file("${rootProject.projectDir}/keystore/bodam.jks")
+                storePassword 'bodam123'
+                keyAlias 'bodam'
+                keyPassword 'bodam123'
+              }
+            }
+            buildTypes {
+              release {
+                signingConfig signingConfigs.release
+                minifyEnabled false
+              }
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          tasks.withType(JavaCompile).configureEach {
+            options.encoding = 'UTF-8'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+            <uses-permission android:name="android.permission.RECORD_AUDIO" />
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+            <uses-permission android:name="android.permission.WAKE_LOCK" />
+            <application
+              android:allowBackup="false"
+              android:icon="@mipmap/ic_launcher"
+              android:label="@string/app_name"
+              android:largeHeap="true"
+              android:supportsRtl="true"
+              android:theme="@style/Theme.BoDam">
+              <activity
+                android:name=".MainActivity"
+                android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density"
+                android:exported="true"
+                android:launchMode="singleTop"
+                android:screenOrientation="portrait"
+                android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+              <service
+                android:name=".BoDamService"
+                android:exported="false"
+                android:foregroundServiceType="microphone|mediaPlayback" />
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <color name="bg">#FF101012</color>
+          </resources>
+          EOF
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <style name="Theme.BoDam" parent="android:Theme.Material.NoActionBar">
+              <item name="android:windowBackground">@color/bg</item>
+              <item name="android:statusBarColor">@color/bg</item>
+              <item name="android:navigationBarColor">@color/bg</item>
+              <item name="android:windowLightStatusBar">false</item>
+            </style>
+          </resources>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <string name="app_name">Bộ đàm</string>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/giaminhphan/bodamapp/MainActivity.java <<'EOF'
+          package com.giaminhphan.bodamapp;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.ConnectivityManager;
+          import android.net.NetworkInfo;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.RenderProcessGoneDetail;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity {
+            private static final String HOME = "https://giaminhphan493-coder.github.io/bo-dam/";
+            private static final String OFFLINE = "file:///android_asset/offline/index.html";
+            private static final int REQ_PERMS = 7;
+
+            private WebView web;
+            private boolean started = false;
+
+            @Override
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              if (handleExit(getIntent())) return;
+              web = new WebView(this);
+              web.setBackgroundColor(0xFF101012);
+              setContentView(web);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setAllowFileAccess(true);
+              s.setMediaPlaybackRequiresUserGesture(false);
+              s.setSupportZoom(false);
+              s.setBuiltInZoomControls(false);
+              s.setDisplayZoomControls(false);
+              s.setCacheMode(WebSettings.LOAD_DEFAULT);
+              web.addJavascriptInterface(new Bridge(), "Android");
+              web.setWebViewClient(new Client());
+              web.setWebChromeClient(new Chrome());
+              askPermissions();
+            }
+
+            @Override
+            protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              handleExit(intent);
+            }
+
+            private boolean handleExit(Intent i) {
+              if (i != null && i.getBooleanExtra("exit", false)) {
+                BoDamService.stop(this);
+                finish();
+                return true;
+              }
+              return false;
+            }
+
+            private boolean hasMic() {
+              return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            }
+
+            private void askPermissions() {
+              ArrayList<String> need = new ArrayList<>();
+              if (!hasMic()) need.add(Manifest.permission.RECORD_AUDIO);
+              if (Build.VERSION.SDK_INT >= 33
+                  && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                need.add(Manifest.permission.POST_NOTIFICATIONS);
+              }
+              if (need.isEmpty()) start();
+              else requestPermissions(need.toArray(new String[0]), REQ_PERMS);
+            }
+
+          @Override
+          public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+            super.onRequestPermissionsResult(code, perms, results);
+            if (code == REQ_PERMS) {
+              if (!hasMic()) Toast.makeText(this, "Cần cấp quyền micro để nói", Toast.LENGTH_LONG).show();
+              start();
+            }
+          }
+
+          private void start() {
+            if (!started) {
+              started = true;
+              web.loadUrl(HOME);
+            }
+            BoDamService.start(this);
+          }
+
+          @Override
+          protected void onResume() {
+            super.onResume();
+            if (web == null) return;
+            web.onResume();
+            web.resumeTimers();
+            if (started && isOfflinePage() && isOnline()) web.loadUrl(HOME);
+          }
+
+          private boolean isOfflinePage() {
+            String u = web.getUrl();
+            return u != null && u.startsWith("file:");
+          }
+
+          private boolean isOnline() {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            NetworkInfo n = cm == null ? null : cm.getActiveNetworkInfo();
+            return n != null && n.isConnected();
+          }
+
+          @Override
+          public void onBackPressed() {
+            if (web != null && web.canGoBack()) web.goBack();
+            else moveTaskToBack(true);
+          }
+
+          @Override
+          protected void onDestroy() {
+            if (web != null) {
+              web.stopLoading();
+              web.destroy();
+              web = null;
+            }
+            super.onDestroy();
+          }
+
+          private class Client extends WebViewClient {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+              Uri u = req.getUrl();
+              String host = u.getHost();
+              if (host != null && host.endsWith("github.io")) return false;
+              try {
+                startActivity(new Intent(Intent.ACTION_VIEW, u));
+              } catch (Exception e) {
+                // Không có ứng dụng mở được liên kết này
+              }
+              return true;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+              if (req.isForMainFrame() && !isOfflinePage()) view.loadUrl(OFFLINE);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+              recreate();
+              return true;
+            }
+          }
+
+          private class Chrome extends WebChromeClient {
+            @Override
+            public void onPermissionRequest(PermissionRequest req) {
+              boolean audio = false;
+              for (String r : req.getResources()) {
+                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) audio = true;
+              }
+              if (audio && hasMic()) req.grant(req.getResources());
+              else req.deny();
+            }
+          }
+
+          public class Bridge {
+            @JavascriptInterface
+            public void status(String text) {
+              BoDamService.status(text);
+            }
+
+            @JavascriptInterface
+            public void openBattery() {
+              runOnUiThread(() -> {
+                try {
+                  startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (Exception e) {
+                  try {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+                  } catch (Exception ignored) {
+                  }
+                }
+              });
+            }
+          }
+          }
+          EOF
+          cat > app/src/main/java/com/giaminhphan/bodamapp/BoDamService.java <<'EOF'
+          package com.giaminhphan.bodamapp;
+
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          public class BoDamService extends Service {
+            private static final String CHANNEL = "bodam_call";
+            private static final int NOTE_ID = 1;
+            private static volatile BoDamService instance;
+
+            private String text = "Bộ đàm đang chạy";
+            private PowerManager.WakeLock wake;
+
+            public static void start(Context c) {
+              Intent i = new Intent(c, BoDamService.class);
+              if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
+              else c.startService(i);
+            }
+
+            public static void stop(Context c) {
+              c.stopService(new Intent(c, BoDamService.class));
+            }
+
+            public static void status(String t) {
+              BoDamService s = instance;
+              if (s != null) s.update(t);
+            }
+
+            @Override
+            public void onCreate() {
+              super.onCreate();
+              instance = this;
+              NotificationChannel ch = new NotificationChannel(CHANNEL, "Bộ đàm", NotificationManager.IMPORTANCE_LOW);
+              ch.setShowBadge(false);
+              getSystemService(NotificationManager.class).createNotificationChannel(ch);
+              PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+              wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bodam:radio");
+              wake.setReferenceCounted(false);
+              wake.acquire();
+              foreground();
+            }
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              foreground();
+              return START_STICKY;
+            }
+
+            private void foreground() {
+              Notification n = build(text);
+              if (Build.VERSION.SDK_INT >= 30) {
+                int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                  type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                }
+                startForeground(NOTE_ID, n, type);
+              } else {
+                startForeground(NOTE_ID, n);
+              }
+            }
+
+            private void update(String t) {
+              if (t == null || t.equals(text)) return;
+              text = t;
+              getSystemService(NotificationManager.class).notify(NOTE_ID, build(text));
+            }
+
+            private Notification build(String t) {
+              PendingIntent pOpen = PendingIntent.getActivity(this, 0, activityIntent(false),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              PendingIntent pExit = PendingIntent.getActivity(this, 1, activityIntent(true),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              return new Notification.Builder(this, CHANNEL)
+                  .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                  .setContentTitle("Bộ đàm")
+                  .setContentText(t)
+                  .setContentIntent(pOpen)
+                  .setOngoing(true)
+                  .setOnlyAlertOnce(true)
+                  .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Thoát", pExit)
+                  .build();
+            }
+
+            private Intent activityIntent(boolean exit) {
+              Intent i = new Intent(this, MainActivity.class);
+              i.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+              if (exit) i.putExtra("exit", true);
+              return i;
+            }
+
+            @Override
+            public void onTaskRemoved(Intent rootIntent) {
+              stopSelf();
+              super.onTaskRemoved(rootIntent);
+            }
+
+            @Override
+            public void onDestroy() {
+              if (wake != null && wake.isHeld()) wake.release();
+              instance = null;
+              super.onDestroy();
+            }
+
+            @Override
+            public IBinder onBind(Intent intent) {
+              return null;
+            }
+          }
+          EOF
+
+      - name: Tải giao diện dự phòng và biểu tượng từ trang web
+        run: |
+          curl -fsSL https://giaminhphan493-coder.github.io/bo-dam/index.html -o app/src/main/assets/offline/index.html || echo '<html><body style="background:#101012;color:#eee;font-family:sans-serif;padding:24px">Chưa có dữ liệu ngoại tuyến</body></html>' > app/src/main/assets/offline/index.html
+          curl -fsSL https://giaminhphan493-coder.github.io/bo-dam/icon-512.png -o app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          find app -type f | sort
+
+      - name: Biên dịch APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Đóng gói APK
+        run: cp app/build/outputs/apk/release/app-release.apk bo-dam.apk
+
+      - name: Lưu APK trong Actions
         uses: actions/upload-artifact@v4
         with:
           name: bo-dam-apk
           path: bo-dam.apk
 
-      - name: Tao Release de tai APK
+      - name: Đăng APK lên Releases
         uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Bộ đàm v1.0 (lần build ${{ github.run_number }})
+          tag_name: v1.2.${{ github.run_number }}
+          name: Bộ đàm 1.2 - lần ${{ github.run_number }}
           files: bo-dam.apk
