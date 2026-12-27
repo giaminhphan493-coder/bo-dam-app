@@ -9,28 +9,30 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: Lấy mã nguồn
-        uses: actions/checkout@v4
-
       - name: Cài Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Cài Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Cài Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Cài thành phần SDK 34
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          command -v unzip > /dev/null || sudo apt-get install -y unzip
+          mkdir -p "$HOME/tools"
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d "$HOME/tools"
+          chmod +x "$HOME/tools/gradle-8.7/bin/gradle"
+          echo "$HOME/tools/gradle-8.7/bin" >> "$GITHUB_PATH"
+
+      - name: Cài thành phần Android SDK 34
+        run: |
+          SDKM="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager)"; fi
+          echo "Dùng sdkmanager tại: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null
 
       - name: Khôi phục khóa ký
         uses: actions/cache@v4
@@ -88,7 +90,7 @@ jobs:
               applicationId 'com.giaminhphan.bodamapp'
               minSdk 26
               targetSdk 34
-              versionCode 3
+              versionCode 4
               versionName '1.2'
             }
             signingConfigs {
@@ -102,7 +104,6 @@ jobs:
             buildTypes {
               release {
                 signingConfig signingConfigs.release
-                minifyEnabled false
               }
             }
             compileOptions {
@@ -188,7 +189,6 @@ jobs:
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
-          import android.provider.Settings;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.RenderProcessGoneDetail;
@@ -224,7 +224,6 @@ jobs:
               s.setSupportZoom(false);
               s.setBuiltInZoomControls(false);
               s.setDisplayZoomControls(false);
-              s.setCacheMode(WebSettings.LOAD_DEFAULT);
               web.addJavascriptInterface(new Bridge(), "Android");
               web.setWebViewClient(new Client());
               web.setWebChromeClient(new Chrome());
@@ -262,118 +261,103 @@ jobs:
               else requestPermissions(need.toArray(new String[0]), REQ_PERMS);
             }
 
-          @Override
-          public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-            super.onRequestPermissionsResult(code, perms, results);
-            if (code == REQ_PERMS) {
-              if (!hasMic()) Toast.makeText(this, "Cần cấp quyền micro để nói", Toast.LENGTH_LONG).show();
-              start();
-            }
-          }
-
-          private void start() {
-            if (!started) {
-              started = true;
-              web.loadUrl(HOME);
-            }
-            BoDamService.start(this);
-          }
-
-          @Override
-          protected void onResume() {
-            super.onResume();
-            if (web == null) return;
-            web.onResume();
-            web.resumeTimers();
-            if (started && isOfflinePage() && isOnline()) web.loadUrl(HOME);
-          }
-
-          private boolean isOfflinePage() {
-            String u = web.getUrl();
-            return u != null && u.startsWith("file:");
-          }
-
-          private boolean isOnline() {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            NetworkInfo n = cm == null ? null : cm.getActiveNetworkInfo();
-            return n != null && n.isConnected();
-          }
-
-          @Override
-          public void onBackPressed() {
-            if (web != null && web.canGoBack()) web.goBack();
-            else moveTaskToBack(true);
-          }
-
-          @Override
-          protected void onDestroy() {
-            if (web != null) {
-              web.stopLoading();
-              web.destroy();
-              web = null;
-            }
-            super.onDestroy();
-          }
-
-          private class Client extends WebViewClient {
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-              Uri u = req.getUrl();
-              String host = u.getHost();
-              if (host != null && host.endsWith("github.io")) return false;
-              try {
-                startActivity(new Intent(Intent.ACTION_VIEW, u));
-              } catch (Exception e) {
-                // Không có ứng dụng mở được liên kết này
+            public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+              super.onRequestPermissionsResult(code, perms, results);
+              if (code == REQ_PERMS) {
+                if (!hasMic()) Toast.makeText(this, "Cần cấp quyền micro để nói", Toast.LENGTH_LONG).show();
+                start();
               }
-              return true;
             }
 
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-              if (req.isForMainFrame() && !isOfflinePage()) view.loadUrl(OFFLINE);
-            }
-
-            @Override
-            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-              recreate();
-              return true;
-            }
-          }
-
-          private class Chrome extends WebChromeClient {
-            @Override
-            public void onPermissionRequest(PermissionRequest req) {
-              boolean audio = false;
-              for (String r : req.getResources()) {
-                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) audio = true;
+            private void start() {
+              if (!started) {
+                started = true;
+                web.loadUrl(HOME);
               }
-              if (audio && hasMic()) req.grant(req.getResources());
-              else req.deny();
-            }
-          }
-
-          public class Bridge {
-            @JavascriptInterface
-            public void status(String text) {
-              BoDamService.status(text);
+              BoDamService.start(this);
             }
 
-            @JavascriptInterface
-            public void openBattery() {
-              runOnUiThread(() -> {
+            @Override
+            protected void onResume() {
+              super.onResume();
+              if (web == null) return;
+              web.onResume();
+              web.resumeTimers();
+              if (started && isOfflinePage() && isOnline()) web.loadUrl(HOME);
+            }
+
+            private boolean isOfflinePage() {
+              String u = web.getUrl();
+              return u != null && u.startsWith("file:");
+            }
+
+            private boolean isOnline() {
+              ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+              NetworkInfo n = cm == null ? null : cm.getActiveNetworkInfo();
+              return n != null && n.isConnected();
+            }
+
+            @Override
+            public void onBackPressed() {
+              if (web != null && web.canGoBack()) web.goBack();
+              else moveTaskToBack(true);
+            }
+
+            @Override
+            protected void onDestroy() {
+              if (web != null) {
+                web.stopLoading();
+                web.destroy();
+                web = null;
+              }
+              super.onDestroy();
+            }
+
+            private class Client extends WebViewClient {
+              @Override
+              public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                String host = u.getHost();
+                if (host != null && host.endsWith("github.io")) return false;
                 try {
-                  startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                  startActivity(new Intent(Intent.ACTION_VIEW, u));
                 } catch (Exception e) {
-                  try {
-                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName())));
-                  } catch (Exception ignored) {
-                  }
+                  // Không có ứng dụng mở được liên kết này
                 }
-              });
+                return true;
+              }
+
+              @Override
+              public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                if (req.isForMainFrame() && !isOfflinePage()) view.loadUrl(OFFLINE);
+              }
+
+              @Override
+              public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                recreate();
+                return true;
+              }
             }
-          }
+
+            private class Chrome extends WebChromeClient {
+              @Override
+              public void onPermissionRequest(PermissionRequest req) {
+                boolean audio = false;
+                for (String r : req.getResources()) {
+                  if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) audio = true;
+                }
+                if (audio && hasMic()) req.grant(req.getResources());
+                else req.deny();
+              }
+            }
+
+            public class Bridge {
+              @JavascriptInterface
+              public void status(String text) {
+                BoDamService.status(text);
+              }
+            }
           }
           EOF
           cat > app/src/main/java/com/giaminhphan/bodamapp/BoDamService.java <<'EOF'
@@ -505,7 +489,9 @@ jobs:
           find app -type f | sort
 
       - name: Biên dịch APK
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          gradle --version
+          gradle assembleRelease --no-daemon --stacktrace
 
       - name: Đóng gói APK
         run: cp app/build/outputs/apk/release/app-release.apk bo-dam.apk
@@ -518,6 +504,8 @@ jobs:
 
       - name: Đăng APK lên Releases
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: v1.2.${{ github.run_number }}
           name: Bộ đàm 1.2 - lần ${{ github.run_number }}
