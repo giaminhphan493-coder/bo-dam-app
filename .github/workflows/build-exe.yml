@@ -1,0 +1,173 @@
+name: Build EXE
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Cài Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Viết mã ứng dụng máy tính
+        run: |
+          mkdir -p bodam-pc/build bodam-pc/offline
+          cd bodam-pc
+          cat > package.json <<'EOF'
+          {
+            "name": "bodam-pc",
+            "productName": "BoDam",
+            "version": "1.2.0",
+            "description": "Bo dam cho may tinh",
+            "author": "giaminhphan493-coder",
+            "main": "main.js",
+            "private": true,
+            "scripts": {
+              "start": "electron ."
+            },
+            "devDependencies": {
+              "electron": "^33.2.0",
+              "electron-builder": "^24.13.3"
+            },
+            "build": {
+              "appId": "com.giaminhphan.bodam.pc",
+              "productName": "BoDam",
+              "artifactName": "BoDam-${version}-${arch}.${ext}",
+              "directories": {
+                "output": "dist",
+                "buildResources": "build"
+              },
+              "files": [
+                "main.js",
+                "package.json",
+                "offline/**/*"
+              ],
+              "win": {
+                "icon": "build/icon.png",
+                "target": [
+                  {
+                    "target": "portable",
+                    "arch": [
+                      "x64"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+          EOF
+          cat > main.js <<'EOF'
+          const { app, BrowserWindow, Menu, session, shell } = require('electron');
+          const path = require('path');
+
+          const HOME = 'https://giaminhphan493-coder.github.io/bo-dam/';
+          const OFFLINE = path.join(__dirname, 'offline', 'index.html');
+          let win = null;
+
+          app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+          if (!app.requestSingleInstanceLock()) {
+            app.exit(0);
+          }
+
+          function createWindow() {
+            Menu.setApplicationMenu(null);
+            win = new BrowserWindow({
+              width: 460,
+              height: 860,
+              minWidth: 360,
+              minHeight: 640,
+              title: 'Bộ đàm',
+              backgroundColor: '#101012',
+              webPreferences: {
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true
+              }
+            });
+            win.loadURL(HOME).catch(() => {});
+            win.webContents.on('did-fail-load', (event, code, desc, url, isMainFrame) => {
+              if (isMainFrame && code !== -3 && !url.startsWith('file:')) {
+                win.loadFile(OFFLINE).catch(() => {});
+              }
+            });
+            win.webContents.setWindowOpenHandler(({ url }) => {
+              shell.openExternal(url);
+              return { action: 'deny' };
+            });
+            win.webContents.on('will-navigate', (event, url) => {
+              if (!url.startsWith(HOME) && !url.startsWith('file:')) {
+                event.preventDefault();
+                shell.openExternal(url);
+              }
+            });
+            win.on('closed', () => {
+              win = null;
+            });
+          }
+
+          app.whenReady().then(() => {
+            session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+              callback(permission === 'media');
+            });
+            session.defaultSession.setPermissionCheckHandler((webContents, permission) => permission === 'media');
+            createWindow();
+          });
+
+          app.on('second-instance', () => {
+            if (win) {
+              if (win.isMinimized()) win.restore();
+              win.focus();
+            }
+          });
+
+          app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) createWindow();
+          });
+
+          app.on('window-all-closed', () => {
+            app.quit();
+          });
+          EOF
+          if ! curl -fsSL https://giaminhphan493-coder.github.io/bo-dam/icon-512.png -o build/icon.png; then
+            echo "Không tải được biểu tượng, dùng biểu tượng mặc định của Electron"
+            sed -i '/"icon"/d' package.json
+          fi
+          curl -fsSL https://giaminhphan493-coder.github.io/bo-dam/index.html -o offline/index.html || echo '<html><body style="background:#101012;color:#eee;font-family:sans-serif;padding:24px">Chưa có dữ liệu ngoại tuyến</body></html>' > offline/index.html
+          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json hợp lệ')"
+          ls -la build offline
+
+      - name: Cài thư viện Electron
+        working-directory: bodam-pc
+        run: npm install --no-audit --no-fund
+
+      - name: Đóng gói file exe
+        working-directory: bodam-pc
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win portable --x64 --publish never
+
+      - name: Lưu file exe trong Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: bo-dam-pc
+          path: bodam-pc/dist/*.exe
+
+      - name: Đăng file exe lên Releases
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: pc-v1.2.${{ github.run_number }}
+          name: Bộ đàm PC 1.2 - lần ${{ github.run_number }}
+          files: bodam-pc/dist/*.exe
