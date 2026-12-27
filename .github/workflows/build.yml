@@ -83,6 +83,7 @@ jobs:
           plugins {
             id 'com.android.application'
           }
+          def buildNo = (System.getenv('BUILD_NUMBER') ?: '4') as Integer
           android {
             namespace 'com.giaminhphan.bodamapp'
             compileSdk 34
@@ -90,8 +91,8 @@ jobs:
               applicationId 'com.giaminhphan.bodamapp'
               minSdk 26
               targetSdk 34
-              versionCode 4
-              versionName '1.2'
+              versionCode buildNo
+              versionName "1.2.${buildNo}"
             }
             signingConfigs {
               release {
@@ -199,12 +200,21 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.Toast;
+          import android.app.AlertDialog;
+          import android.content.SharedPreferences;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
           import java.util.ArrayList;
 
           public class MainActivity extends Activity {
             private static final String HOME = "https://giaminhphan493-coder.github.io/bo-dam/";
             private static final String OFFLINE = "file:///android_asset/offline/index.html";
             private static final int REQ_PERMS = 7;
+            private static final String RELEASES_URL = "https://api.github.com/repos/giaminhphan493-coder/bo-dam-app/releases?per_page=10";
 
             private WebView web;
             private boolean started = false;
@@ -274,6 +284,7 @@ jobs:
               if (!started) {
                 started = true;
                 web.loadUrl(HOME);
+                checkUpdate();
               }
               BoDamService.start(this);
             }
@@ -312,6 +323,71 @@ jobs:
                 web = null;
               }
               super.onDestroy();
+            }
+
+            private void checkUpdate() {
+              SharedPreferences sp = getSharedPreferences("bodam", MODE_PRIVATE);
+              long now = System.currentTimeMillis();
+              if (now - sp.getLong("last_check", 0) < 6L * 60 * 60 * 1000) return;
+              new Thread(() -> {
+                try {
+                  HttpURLConnection c = (HttpURLConnection) new URL(RELEASES_URL).openConnection();
+                  c.setConnectTimeout(6000);
+                  c.setReadTimeout(6000);
+                  c.setRequestProperty("Accept", "application/vnd.github+json");
+                  c.setRequestProperty("User-Agent", "BoDam-APK");
+                  if (c.getResponseCode() != 200) return;
+                  sp.edit().putLong("last_check", System.currentTimeMillis()).apply();
+                  StringBuilder sb = new StringBuilder();
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                  }
+                  JSONArray rels = new JSONArray(sb.toString());
+                  for (int i = 0; i < rels.length(); i++) {
+                    JSONObject rel = rels.getJSONObject(i);
+                    String tag = rel.optString("tag_name", "");
+                    String url = findApkUrl(rel.optJSONArray("assets"));
+                    if (!tag.startsWith("v") || url == null) continue;
+                    int build = Integer.parseInt(tag.substring(tag.lastIndexOf('.') + 1));
+                    if (build > myBuild()) showUpdate(tag, url);
+                    return;
+                  }
+                } catch (Exception e) {
+                  // Không có mạng hoặc GitHub lỗi: bỏ qua, không làm phiền người dùng
+                }
+              }).start();
+            }
+
+            private String findApkUrl(JSONArray assets) {
+              if (assets == null) return null;
+              for (int j = 0; j < assets.length(); j++) {
+                JSONObject a = assets.optJSONObject(j);
+                if (a != null && "bo-dam.apk".equals(a.optString("name"))) {
+                  return a.optString("browser_download_url", null);
+                }
+              }
+              return null;
+            }
+
+            private int myBuild() {
+              try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+              } catch (Exception e) {
+                return 0;
+              }
+            }
+
+            private void showUpdate(String tag, String url) {
+              runOnUiThread(() -> {
+                if (isFinishing()) return;
+                new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("Có bản mới")
+                    .setMessage("Bộ đàm vừa có bản mới (" + tag + "). Tải về và cài đè lên bản đang dùng?")
+                    .setPositiveButton("Tải về", (d, w) -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))))
+                    .setNegativeButton("Để sau", null)
+                    .show();
+              });
             }
 
             private class Client extends WebViewClient {
@@ -489,6 +565,8 @@ jobs:
           find app -type f | sort
 
       - name: Biên dịch APK
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           gradle --version
           gradle assembleRelease --no-daemon --stacktrace
