@@ -11,6 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Lấy mã nguồn (đọc NOTES.md)
+        uses: actions/checkout@v4
+
       - name: Cài Java 17
         uses: actions/setup-java@v4
         with:
@@ -112,6 +115,10 @@ jobs:
               targetCompatibility JavaVersion.VERSION_17
             }
           }
+          dependencies {
+            implementation 'com.google.android.gms:play-services-nearby:18.1.0'
+            implementation 'androidx.core:core:1.13.1'
+          }
           tasks.withType(JavaCompile).configureEach {
             options.encoding = 'UTF-8'
           }
@@ -121,6 +128,18 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+            <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+            <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+            <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+            <uses-permission android:name="android.permission.CAMERA" />
             <uses-permission android:name="android.permission.RECORD_AUDIO" />
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -128,6 +147,8 @@ jobs:
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
             <uses-permission android:name="android.permission.WAKE_LOCK" />
+            <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+            <uses-feature android:name="android.hardware.camera" android:required="false" />
             <application
               android:allowBackup="false"
               android:icon="@mipmap/ic_launcher"
@@ -151,6 +172,13 @@ jobs:
                 android:name=".BoDamService"
                 android:exported="false"
                 android:foregroundServiceType="microphone|mediaPlayback" />
+              <provider
+                android:name="androidx.core.content.FileProvider"
+                android:authorities="com.giaminhphan.bodamapp.fileprovider"
+                android:exported="false"
+                android:grantUriPermissions="true">
+                  <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+              </provider>
             </application>
           </manifest>
           EOF
@@ -177,19 +205,30 @@ jobs:
             <string name="app_name">Bộ đàm</string>
           </resources>
           EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+            <external-files-path name="updates" path="updates/" />
+          </paths>
+          EOF
+
           cat > app/src/main/java/com/giaminhphan/bodamapp/MainActivity.java <<'EOF'
           package com.giaminhphan.bodamapp;
 
           import android.Manifest;
           import android.app.Activity;
+          import android.app.AlertDialog;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.net.ConnectivityManager;
           import android.net.NetworkInfo;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.RenderProcessGoneDetail;
@@ -199,24 +238,22 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
-          import android.widget.Toast;
-          import android.app.AlertDialog;
-          import android.content.SharedPreferences;
           import java.io.BufferedReader;
           import java.io.InputStreamReader;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.util.ArrayList;
           import org.json.JSONArray;
           import org.json.JSONObject;
-          import java.util.ArrayList;
 
           public class MainActivity extends Activity {
             private static final String HOME = "https://giaminhphan493-coder.github.io/bo-dam/";
             private static final String OFFLINE = "file:///android_asset/offline/index.html";
-            private static final int REQ_PERMS = 7;
             private static final String RELEASES_URL = "https://api.github.com/repos/giaminhphan493-coder/bo-dam-app/releases?per_page=10";
+            private static final int REQ_PERMS = 7;
 
             private WebView web;
+            private NearbyManager nb;
             private boolean started = false;
 
             @Override
@@ -234,6 +271,7 @@ jobs:
               s.setSupportZoom(false);
               s.setBuiltInZoomControls(false);
               s.setDisplayZoomControls(false);
+              nb = new NearbyManager(this);
               web.addJavascriptInterface(new Bridge(), "Android");
               web.setWebViewClient(new Client());
               web.setWebChromeClient(new Chrome());
@@ -256,42 +294,66 @@ jobs:
               return false;
             }
 
-            private boolean hasMic() {
-              return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            // Quyền cần cho micro, camera, vị trí (bản đồ) và Bluetooth/Wi-Fi (chế độ Ở gần)
+            private String[] missingPerms() {
+              ArrayList<String> p = new ArrayList<>();
+              p.add(Manifest.permission.RECORD_AUDIO);
+              p.add(Manifest.permission.CAMERA);
+              p.add(Manifest.permission.ACCESS_FINE_LOCATION);
+              p.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+              if (Build.VERSION.SDK_INT >= 31) {
+                p.add(Manifest.permission.BLUETOOTH_ADVERTISE);
+                p.add(Manifest.permission.BLUETOOTH_CONNECT);
+                p.add(Manifest.permission.BLUETOOTH_SCAN);
+              }
+              if (Build.VERSION.SDK_INT >= 33) {
+                p.add(Manifest.permission.NEARBY_WIFI_DEVICES);
+                p.add(Manifest.permission.POST_NOTIFICATIONS);
+              }
+              ArrayList<String> need = new ArrayList<>();
+              for (String x : p) {
+                if (checkSelfPermission(x) != PackageManager.PERMISSION_GRANTED) need.add(x);
+              }
+              return need.toArray(new String[0]);
             }
 
             private void askPermissions() {
-              ArrayList<String> need = new ArrayList<>();
-              if (!hasMic()) need.add(Manifest.permission.RECORD_AUDIO);
-              if (Build.VERSION.SDK_INT >= 33
-                  && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                need.add(Manifest.permission.POST_NOTIFICATIONS);
-              }
-              if (need.isEmpty()) start();
-              else requestPermissions(need.toArray(new String[0]), REQ_PERMS);
+              String[] need = missingPerms();
+              if (need.length == 0) start();
+              else requestPermissions(need, REQ_PERMS);
             }
 
             @Override
             public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
               super.onRequestPermissionsResult(code, perms, results);
-              if (code == REQ_PERMS) {
-                if (!hasMic()) Toast.makeText(this, "Cần cấp quyền micro để nói", Toast.LENGTH_LONG).show();
-                start();
-              }
+              if (code == REQ_PERMS) start();
             }
 
             private void start() {
               if (!started) {
                 started = true;
                 web.loadUrl(HOME);
-                checkUpdate();
+                Updater.check(this);
+                Updater.afterUpdate(this);
               }
               BoDamService.start(this);
+            }
+
+            // Gửi mã JavaScript về WebView (luôn chạy trên luồng giao diện)
+            void jsOut(String code) {
+              runOnUiThread(() -> {
+                if (web != null) web.evaluateJavascript(code, null);
+              });
+            }
+
+            private boolean hasPerm(String p) {
+              return checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
             }
 
             @Override
             protected void onResume() {
               super.onResume();
+              Updater.resumeInstall(this);
               if (web == null) return;
               web.onResume();
               web.resumeTimers();
@@ -317,6 +379,7 @@ jobs:
 
             @Override
             protected void onDestroy() {
+              if (nb != null) nb.stop();
               if (web != null) {
                 web.stopLoading();
                 web.destroy();
@@ -325,69 +388,40 @@ jobs:
               super.onDestroy();
             }
 
-            private void checkUpdate() {
-              SharedPreferences sp = getSharedPreferences("bodam", MODE_PRIVATE);
-              long now = System.currentTimeMillis();
-              if (now - sp.getLong("last_check", 0) < 6L * 60 * 60 * 1000) return;
-              new Thread(() -> {
-                try {
-                  HttpURLConnection c = (HttpURLConnection) new URL(RELEASES_URL).openConnection();
-                  c.setConnectTimeout(6000);
-                  c.setReadTimeout(6000);
-                  c.setRequestProperty("Accept", "application/vnd.github+json");
-                  c.setRequestProperty("User-Agent", "BoDam-APK");
-                  if (c.getResponseCode() != 200) return;
-                  sp.edit().putLong("last_check", System.currentTimeMillis()).apply();
-                  StringBuilder sb = new StringBuilder();
-                  try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
-                    String line;
-                    while ((line = r.readLine()) != null) sb.append(line);
-                  }
-                  JSONArray rels = new JSONArray(sb.toString());
-                  for (int i = 0; i < rels.length(); i++) {
-                    JSONObject rel = rels.getJSONObject(i);
-                    String tag = rel.optString("tag_name", "");
-                    String url = findApkUrl(rel.optJSONArray("assets"));
-                    if (!tag.startsWith("v") || url == null) continue;
-                    int build = Integer.parseInt(tag.substring(tag.lastIndexOf('.') + 1));
-                    if (build > myBuild()) showUpdate(tag, url);
+            // Cầu nối JavaScript: trang web gọi Android.xxx() để dùng chế độ Ở gần và thông báo
+            public class Bridge {
+              @JavascriptInterface
+              public void status(String text) {
+                BoDamService.status(text);
+              }
+
+              @JavascriptInterface
+              public void nbStart(String room, String name) {
+                runOnUiThread(() -> {
+                  String[] need = missingPerms();
+                  if (need.length > 0) {
+                    requestPermissions(need, REQ_PERMS);
+                    jsOut("__nb && __nb.err('Cần cấp quyền Bluetooth và vị trí')");
                     return;
                   }
-                } catch (Exception e) {
-                  // Không có mạng hoặc GitHub lỗi: bỏ qua, không làm phiền người dùng
-                }
-              }).start();
-            }
-
-            private String findApkUrl(JSONArray assets) {
-              if (assets == null) return null;
-              for (int j = 0; j < assets.length(); j++) {
-                JSONObject a = assets.optJSONObject(j);
-                if (a != null && "bo-dam.apk".equals(a.optString("name"))) {
-                  return a.optString("browser_download_url", null);
-                }
+                  nb.start(room, name);
+                });
               }
-              return null;
-            }
 
-            private int myBuild() {
-              try {
-                return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
-              } catch (Exception e) {
-                return 0;
+              @JavascriptInterface
+              public void nbStop() {
+                nb.stop();
               }
-            }
 
-            private void showUpdate(String tag, String url) {
-              runOnUiThread(() -> {
-                if (isFinishing()) return;
-                new AlertDialog.Builder(MainActivity.this)
-                    .setTitle("Có bản mới")
-                    .setMessage("Bộ đàm vừa có bản mới (" + tag + "). Tải về và cài đè lên bản đang dùng?")
-                    .setPositiveButton("Tải về", (d, w) -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))))
-                    .setNegativeButton("Để sau", null)
-                    .show();
-              });
+              @JavascriptInterface
+              public void nbSend(String id, String json) {
+                nb.send(id, json);
+              }
+
+              @JavascriptInterface
+              public void nbMic(boolean on, String target) {
+                nb.setMic(on, target);
+              }
             }
 
             private class Client extends WebViewClient {
@@ -416,23 +450,515 @@ jobs:
               }
             }
 
+            // Quyền cho trang web: micro, camera (quét QR) và vị trí (bản đồ)
             private class Chrome extends WebChromeClient {
               @Override
               public void onPermissionRequest(PermissionRequest req) {
-                boolean audio = false;
+                boolean ok = true;
                 for (String r : req.getResources()) {
-                  if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) audio = true;
+                  if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r) && !hasPerm(Manifest.permission.RECORD_AUDIO)) ok = false;
+                  if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r) && !hasPerm(Manifest.permission.CAMERA)) ok = false;
                 }
-                if (audio && hasMic()) req.grant(req.getResources());
+                if (ok) req.grant(req.getResources());
                 else req.deny();
+              }
+
+              @Override
+              public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+                boolean ok = hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) || hasPerm(Manifest.permission.ACCESS_COARSE_LOCATION);
+                cb.invoke(origin, ok, true);
               }
             }
 
-            public class Bridge {
-              @JavascriptInterface
-              public void status(String text) {
-                BoDamService.status(text);
+          }
+          EOF
+          cat > app/src/main/java/com/giaminhphan/bodamapp/Updater.java <<'EOF'
+          package com.giaminhphan.bodamapp;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.ProgressDialog;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.Process;
+          import android.provider.Settings;
+          import android.widget.Toast;
+          import androidx.core.content.FileProvider;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          // Cập nhật: báo bản mới (phiên bản + tính năng mới), tải về, mở trình cài đặt, rồi báo khởi động lại
+          public class Updater {
+            private static final String RELEASES_URL = "https://api.github.com/repos/giaminhphan493-coder/bo-dam-app/releases?per_page=10";
+            private static final String PREFS = "bodam";
+            private static final long EVERY_MS = 6L * 60 * 60 * 1000;
+
+            // Kiểm tra bản mới chạy nền, tối đa 6 giờ một lần; không có mạng thì bỏ qua
+            static void check(Activity a) {
+              SharedPreferences sp = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              if (System.currentTimeMillis() - sp.getLong("last_check", 0) < EVERY_MS) return;
+              new Thread(() -> {
+                try {
+                  JSONObject rel = latestRelease();
+                  if (rel == null) return;
+                  sp.edit().putLong("last_check", System.currentTimeMillis()).apply();
+                  int build = buildOf(rel.optString("tag_name", ""));
+                  if (build <= myBuild(a)) return;
+                  String url = apkUrl(rel);
+                  String notes = rel.optString("body", "").trim();
+                  if (notes.length() > 1500) notes = notes.substring(0, 1500) + "…";
+                  String msg = notes.isEmpty() ? "Có bản cập nhật mới." : notes;
+                  a.runOnUiThread(() -> {
+                    if (a.isFinishing()) return;
+                    new AlertDialog.Builder(a)
+                        .setTitle("Có bản mới 1.2." + build)
+                        .setMessage(msg)
+                        .setPositiveButton("Cài đặt cập nhật", (d, w) -> download(a, url, build))
+                        .setNegativeButton("Để sau", null)
+                        .show();
+                  });
+                } catch (Exception e) {
+                  // Không có mạng hoặc GitHub lỗi: bỏ qua, không làm phiền người dùng
+                }
+              }).start();
+            }
+
+            // Tải APK về máy, có thanh tiến trình; xong thì cài
+            static void download(Activity a, String url, int build) {
+              ProgressDialog pd = new ProgressDialog(a);
+              pd.setTitle("Đang tải bản 1.2." + build);
+              pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+              pd.setMax(100);
+              pd.setCancelable(false);
+              pd.show();
+              new Thread(() -> {
+                try {
+                  File dir = new File(a.getExternalFilesDir(null), "updates");
+                  dir.mkdirs();
+                  File f = new File(dir, "bo-dam.apk");
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(30000);
+                  c.setInstanceFollowRedirects(true);
+                  long total = c.getContentLengthLong();
+                  long done = 0;
+                  try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(f)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                      done += n;
+                      if (total > 0) {
+                        int p = (int) (done * 100 / total);
+                        a.runOnUiThread(() -> pd.setProgress(p));
+                      }
+                    }
+                  }
+                  a.runOnUiThread(() -> {
+                    pd.dismiss();
+                    prepareInstall(a, f, build);
+                  });
+                } catch (Exception e) {
+                  a.runOnUiThread(() -> {
+                    pd.dismiss();
+                    Toast.makeText(a, "Không tải được bản mới. Kiểm tra mạng rồi bấm lại.", Toast.LENGTH_LONG).show();
+                  });
+                }
+              }).start();
+            }
+
+            // Có quyền cài đặt thì cài luôn; chưa có thì mở đúng trang để bật, quay lại app sẽ tự cài tiếp
+            static void prepareInstall(Activity a, File f, int build) {
+              SharedPreferences sp = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) {
+                new AlertDialog.Builder(a)
+                    .setTitle("Cho phép cài đặt")
+                    .setMessage("Bật \"Cho phép từ nguồn này\" cho Bộ đàm. Bật xong quay lại app, bản mới sẽ tự cài.")
+                    .setPositiveButton("Mở cài đặt", (d, w) -> {
+                      sp.edit().putBoolean("ready_install", true).apply();
+                      a.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                          Uri.parse("package:" + a.getPackageName())));
+                    })
+                    .setNegativeButton("Để sau", null)
+                    .show();
+                return;
               }
+              startInstaller(a);
+            }
+
+            // Quay lại app sau khi vừa bật quyền cài đặt: cài tiếp bản đã tải
+            static void resumeInstall(Activity a) {
+              SharedPreferences sp = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              if (!sp.getBoolean("ready_install", false)) return;
+              if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) return;
+              startInstaller(a);
+            }
+
+            // Mở trình cài đặt của Android với file APK đã tải (người dùng bấm Cài đặt một lần để xác nhận)
+            static void startInstaller(Activity a) {
+              SharedPreferences sp = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              File f = new File(new File(a.getExternalFilesDir(null), "updates"), "bo-dam.apk");
+              sp.edit().putBoolean("ready_install", false).apply();
+              if (!f.exists()) return;
+              sp.edit().putBoolean("pending_restart", true).putInt("prev_build", myBuild(a)).apply();
+              Uri uri = FileProvider.getUriForFile(a, a.getPackageName() + ".fileprovider", f);
+              Intent i = new Intent(Intent.ACTION_VIEW);
+              i.setDataAndType(uri, "application/vnd.android.package-archive");
+              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              a.startActivity(i);
+            }
+
+            // Sau khi cài xong, mở app lên sẽ báo khởi động lại để dùng bản mới
+            static void afterUpdate(Activity a) {
+              SharedPreferences sp = a.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              if (!sp.getBoolean("pending_restart", false)) return;
+              int now = myBuild(a);
+              if (now <= sp.getInt("prev_build", 0)) return;
+              sp.edit().putBoolean("pending_restart", false).apply();
+              new AlertDialog.Builder(a)
+                  .setTitle("Đã cập nhật")
+                  .setMessage("Bộ đàm đã lên phiên bản 1.2." + now + ". Bấm Khởi động lại để dùng bản mới.")
+                  .setCancelable(false)
+                  .setPositiveButton("Khởi động lại", (d, w) -> restart(a))
+                  .show();
+            }
+
+            // Đóng hẳn app rồi mở lại màn hình chính
+            static void restart(Activity a) {
+              Intent i = a.getPackageManager().getLaunchIntentForPackage(a.getPackageName());
+              if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                a.startActivity(i);
+              }
+              a.finishAffinity();
+              new Handler(Looper.getMainLooper()).postDelayed(() -> Process.killProcess(Process.myPid()), 500);
+            }
+
+            // Bản phát hành mới nhất có file bo-dam.apk (tag dạng v1.2.N)
+            static JSONObject latestRelease() throws Exception {
+              HttpURLConnection c = (HttpURLConnection) new URL(RELEASES_URL).openConnection();
+              c.setConnectTimeout(6000);
+              c.setReadTimeout(6000);
+              c.setRequestProperty("Accept", "application/vnd.github+json");
+              c.setRequestProperty("User-Agent", "BoDam-APK");
+              if (c.getResponseCode() != 200) return null;
+              StringBuilder sb = new StringBuilder();
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+              }
+              JSONArray rels = new JSONArray(sb.toString());
+              for (int i = 0; i < rels.length(); i++) {
+                JSONObject rel = rels.getJSONObject(i);
+                if (rel.optString("tag_name", "").startsWith("v") && apkUrl(rel) != null) return rel;
+              }
+              return null;
+            }
+
+            static String apkUrl(JSONObject rel) {
+              JSONArray as = rel.optJSONArray("assets");
+              if (as == null) return null;
+              for (int j = 0; j < as.length(); j++) {
+                JSONObject x = as.optJSONObject(j);
+                if (x != null && "bo-dam.apk".equals(x.optString("name"))) return x.optString("browser_download_url", null);
+              }
+              return null;
+            }
+
+            static int buildOf(String tag) {
+              try {
+                return Integer.parseInt(tag.substring(tag.lastIndexOf('.') + 1));
+              } catch (Exception e) {
+                return 0;
+              }
+            }
+
+            static int myBuild(Context c) {
+              try {
+                return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+              } catch (Exception e) {
+                return 0;
+              }
+            }
+          }
+          EOF
+
+          cat > app/src/main/java/com/giaminhphan/bodamapp/NearbyManager.java <<'EOF'
+          package com.giaminhphan.bodamapp;
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioManager;
+          import android.media.AudioRecord;
+          import android.media.AudioTrack;
+          import android.media.MediaRecorder;
+          import com.google.android.gms.nearby.Nearby;
+          import com.google.android.gms.nearby.connection.AdvertisingOptions;
+          import com.google.android.gms.nearby.connection.ConnectionInfo;
+          import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback;
+          import com.google.android.gms.nearby.connection.ConnectionResolution;
+          import com.google.android.gms.nearby.connection.ConnectionsClient;
+          import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo;
+          import com.google.android.gms.nearby.connection.DiscoveryOptions;
+          import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback;
+          import com.google.android.gms.nearby.connection.Payload;
+          import com.google.android.gms.nearby.connection.PayloadCallback;
+          import com.google.android.gms.nearby.connection.PayloadTransferUpdate;
+          import com.google.android.gms.nearby.connection.Strategy;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.LinkedBlockingQueue;
+
+          // Chế độ Ở GẦN: nối các máy gần nhau qua Bluetooth/Wi-Fi, không cần internet.
+          // Tin nhắn là JSON (byte đầu = 2); giọng nói là PCM 16 kHz (byte đầu = 1).
+          public class NearbyManager {
+            static final String SERVICE_ID = "com.giaminhphan.bodamapp.nearby";
+            static final int RATE = 16000;
+            static final int FRAME = 320;
+            private final MainActivity host;
+            private final ConnectionsClient client;
+            private final Map<String, String> names = new ConcurrentHashMap<>();
+            private final Set<String> linked = ConcurrentHashMap.newKeySet();
+            private volatile String room = "";
+            private volatile String myName = "Máy";
+            private volatile boolean running = false;
+            private volatile boolean micOn = false;
+            private volatile String micTarget = "";
+            private AudioRecord rec;
+            private AudioTrack track;
+            private Thread playT;
+            private final LinkedBlockingQueue<byte[]> playQ = new LinkedBlockingQueue<>();
+
+            NearbyManager(MainActivity host) {
+              this.host = host;
+              this.client = Nearby.getConnectionsClient(host);
+            }
+
+            void start(String room, String name) {
+              stop();
+              this.room = room == null ? "" : room;
+              this.myName = name == null ? "Máy" : name;
+              running = true;
+              AdvertisingOptions adv = new AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build();
+              client.startAdvertising("R" + this.room + "|" + this.myName, SERVICE_ID, lifecycle, adv)
+                  .addOnFailureListener(e -> host.jsOut("__nb && __nb.err('" + esc(String.valueOf(e.getMessage())) + "')"));
+              DiscoveryOptions disc = new DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build();
+              client.startDiscovery(SERVICE_ID, discovery, disc)
+                  .addOnFailureListener(e -> host.jsOut("__nb && __nb.err('" + esc(String.valueOf(e.getMessage())) + "')"));
+              startPlayback();
+            }
+
+            void stop() {
+              running = false;
+              setMic(false, "");
+              try { client.stopAdvertising(); } catch (Exception e) { }
+              try { client.stopDiscovery(); } catch (Exception e) { }
+              try { client.stopAllEndpoints(); } catch (Exception e) { }
+              names.clear();
+              linked.clear();
+              stopPlayback();
+            }
+
+            void send(String id, String json) {
+              byte[] body = json.getBytes(StandardCharsets.UTF_8);
+              byte[] out = new byte[body.length + 1];
+              out[0] = 2;
+              System.arraycopy(body, 0, out, 1, body.length);
+              Payload p = Payload.fromBytes(out);
+              List<String> to = new ArrayList<>();
+              if ("*".equals(id)) to.addAll(linked);
+              else to.add(id);
+              if (!to.isEmpty()) client.sendPayload(to, p);
+            }
+
+            void setMic(boolean on, String target) {
+              micTarget = target == null ? "" : target;
+              if (on == micOn) return;
+              micOn = on;
+              if (on) startCapture();
+              else stopCapture();
+            }
+
+            private void startCapture() {
+              if (host.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                micOn = false;
+                host.jsOut("__nb && __nb.err('Chưa cấp quyền micro')");
+                return;
+              }
+              int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+              AudioRecord r = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE,
+                  AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, FRAME * 4));
+              if (r.getState() != AudioRecord.STATE_INITIALIZED) {
+                r.release();
+                micOn = false;
+                return;
+              }
+              rec = r;
+              r.startRecording();
+              new Thread(() -> {
+                byte[] buf = new byte[FRAME * 2];
+                while (micOn) {
+                  int n = r.read(buf, 0, buf.length);
+                  if (n <= 0) continue;
+                  byte[] out = new byte[n + 1];
+                  out[0] = 1;
+                  System.arraycopy(buf, 0, out, 1, n);
+                  Payload p = Payload.fromBytes(out);
+                  List<String> to = new ArrayList<>();
+                  if (micTarget.isEmpty()) to.addAll(linked);
+                  else if (linked.contains(micTarget)) to.add(micTarget);
+                  if (!to.isEmpty()) client.sendPayload(to, p);
+                }
+              }, "bd-cap").start();
+            }
+
+            private void stopCapture() {
+              micOn = false;
+              AudioRecord r = rec;
+              rec = null;
+              if (r != null) {
+                try { r.stop(); } catch (Exception e) { }
+                r.release();
+              }
+            }
+
+            private final ConnectionLifecycleCallback lifecycle = new ConnectionLifecycleCallback() {
+              @Override
+              public void onConnectionInitiated(String id, ConnectionInfo info) {
+                if (running && room.equals(roomOf(info.getEndpointName()))) {
+                  names.put(id, nameOf(info.getEndpointName()));
+                  client.acceptConnection(id, payloads);
+                } else {
+                  client.rejectConnection(id);
+                }
+              }
+
+              @Override
+              public void onConnectionResult(String id, ConnectionResolution res) {
+                if (res.getStatus().isSuccess()) {
+                  linked.add(id);
+                  host.jsOut("__nb && __nb.up('" + id + "','" + esc(names.get(id)) + "')");
+                } else {
+                  names.remove(id);
+                }
+              }
+
+              @Override
+              public void onDisconnected(String id) {
+                linked.remove(id);
+                names.remove(id);
+                host.jsOut("__nb && __nb.down('" + id + "')");
+              }
+            };
+
+            private final EndpointDiscoveryCallback discovery = new EndpointDiscoveryCallback() {
+              @Override
+              public void onEndpointFound(String id, DiscoveredEndpointInfo info) {
+                if (running && !linked.contains(id) && !names.containsKey(id)
+                    && room.equals(roomOf(info.getEndpointName()))) {
+                  client.requestConnection(myName, id, lifecycle).addOnFailureListener(e -> { });
+                }
+              }
+
+              @Override
+              public void onEndpointLost(String id) { }
+            };
+
+            private final PayloadCallback payloads = new PayloadCallback() {
+              @Override
+              public void onPayloadReceived(String id, Payload p) {
+                if (p.getType() != Payload.Type.BYTES) return;
+                byte[] b = p.asBytes();
+                if (b == null || b.length < 2) return;
+                if (b[0] == 1) {
+                  playQ.offer(Arrays.copyOfRange(b, 1, b.length));
+                  if (playQ.size() > 12) playQ.poll();
+                  return;
+                }
+                if (b[0] == 2) {
+                  String json = new String(b, 1, b.length - 1, StandardCharsets.UTF_8)
+                      .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+                  host.jsOut("__nb && __nb.msg('" + id + "', " + json + ")");
+                }
+              }
+
+              @Override
+              public void onPayloadTransferUpdate(String id, PayloadTransferUpdate u) { }
+            };
+
+            private void startPlayback() {
+              if (track != null) return;
+              int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+              track = new AudioTrack(
+                  new AudioAttributes.Builder()
+                      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                      .build(),
+                  new AudioFormat.Builder()
+                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setSampleRate(RATE)
+                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                      .build(),
+                  Math.max(min, FRAME * 8), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+              track.play();
+              playT = new Thread(() -> {
+                while (running) {
+                  try {
+                    byte[] f = playQ.take();
+                    AudioTrack t = track;
+                    if (t != null) t.write(f, 0, f.length);
+                  } catch (InterruptedException e) {
+                    return;
+                  }
+                }
+              }, "bd-play");
+              playT.start();
+            }
+
+            private void stopPlayback() {
+              if (playT != null) playT.interrupt();
+              playT = null;
+              playQ.clear();
+              AudioTrack t = track;
+              track = null;
+              if (t != null) {
+                try { t.stop(); } catch (Exception e) { }
+                t.release();
+              }
+            }
+
+            private static String roomOf(String name) {
+              if (name == null || !name.startsWith("R")) return "";
+              int bar = name.indexOf('|');
+              return bar > 1 ? name.substring(1, bar) : "";
+            }
+
+            private static String nameOf(String name) {
+              int bar = name == null ? -1 : name.indexOf('|');
+              return bar >= 0 && bar + 1 < name.length() ? name.substring(bar + 1) : "Máy";
+            }
+
+            private static String esc(String s) {
+              return s == null ? "" : s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
             }
           }
           EOF
@@ -580,6 +1106,13 @@ jobs:
           name: bo-dam-apk
           path: bo-dam.apk
 
+      - name: Tạo ghi chú bản cập nhật
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          printf 'Phiên bản 1.2.%s\n\n' "$BUILD_NUMBER" > release-notes.txt
+          if [ -f NOTES.md ]; then cat NOTES.md >> release-notes.txt; else printf 'Cải thiện và sửa lỗi.\n' >> release-notes.txt; fi
+
       - name: Đăng APK lên Releases
         uses: softprops/action-gh-release@v2
         env:
@@ -587,4 +1120,5 @@ jobs:
         with:
           tag_name: v1.2.${{ github.run_number }}
           name: Bộ đàm 1.2 - lần ${{ github.run_number }}
+          body_path: release-notes.txt
           files: bo-dam.apk
